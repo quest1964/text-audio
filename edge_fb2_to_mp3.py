@@ -1,7 +1,6 @@
 import edge_tts
 import asyncio
 import argparse
-import time
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from tqdm import tqdm
@@ -9,9 +8,6 @@ import base64
 from html import unescape
 from io import StringIO
 import re
-
-import sys
-from pathlib import Path
 import aiohttp
 from edge_tts.exceptions import EdgeTTSException
 
@@ -24,8 +20,7 @@ VOICE = "ru-RU-DmitryNeural"
 BASE_AUDIO_PATH = Path(r"\\HOME7\Audiobooks\AI-voice")
 NAMESPACE = {'fb': 'http://www.gribuser.ru/xml/fictionbook/2.0'}
 CHUNK_SIZE = 10000  # max chars per chunk
-EDGE_RETRIES = 4
-EDGE_RETRY_DELAY = 10.0
+ATTEMPTS = 10
 
 # ===============================
 # Exceptions
@@ -38,11 +33,6 @@ class FB2ParseError(FB2Error):
 
 class AudioGenerationError(FB2Error):
     pass
-
-# ===============================
-# Utilities
-# ===============================
-import re
 
 def clean_fb2_text(text: str) -> str:
     """
@@ -83,6 +73,9 @@ def extract_text(element):
 
 def split_text_into_chunks(text: str, max_length: int = CHUNK_SIZE):
     """Split text into deterministic chunks of ~max_length chars."""
+    if max_length <= 0:
+        raise ValueError("max_length must be greater than zero")
+
     if len(text) <= max_length:
         return [text.strip()]
     
@@ -97,7 +90,7 @@ def split_text_into_chunks(text: str, max_length: int = CHUNK_SIZE):
         sentence = clean_fb2_text(sentence)
         if not sentence.endswith("."):
             sentence += "."
-        if len(current_chunk) + len(sentence) < max_length:
+        if len(current_chunk) + len(sentence) <= max_length:
             current_chunk += sentence + " "
         else:
             chunks.append(current_chunk.strip())
@@ -164,11 +157,9 @@ def parse_fb2(fb2_path: Path):
         content = unescape(content)          # converts &nbsp;, &deg;, etc.
         content = content.replace("\xa0", " ")  # normalize non-breaking space
 
-        # OPTIONAL: remove any remaining unknown entities
-        # content = re.sub(r"&[a-zA-Z]+;", "", content)
-
         # Parse from string instead of file
         tree = ET.parse(StringIO(content))
+
     except ET.ParseError as e:
         # Extract useful details
         line, column = e.position if hasattr(e, "position") else (None, None)
@@ -232,193 +223,8 @@ def parse_fb2(fb2_path: Path):
 
     return title, author, chapters
 
-# ===============================
-# Edge TTS
-# ===============================
 
-import re
-from pathlib import Path
-from tqdm import tqdm
-import edge_tts
-
-
-async def generate_with_progress_new2(text: str, output_path: Path):
-
-    # Split at commas, preserving the comma at the end of each portion.
-    portions = re.findall(r'[^,]+,?|$', text)
-    portions = [p for p in portions if p.strip()]
-
-    total_chars = len(text)
-    total_portions = len(portions)
-
-    print(f" total_chars={total_chars}")
-    print(f" total_portions={total_portions}")
-    print(f" output_path={output_path}")
-
-    duration = 0
-    char_count = 0
-
-    with open(output_path, "wb") as audio_file:
-
-        with tqdm(
-            total=total_chars,
-            desc="Generating",
-            unit="char",
-            position=0,
-            ncols=100
-        ) as pbar:
-
-            for index, portion in enumerate(portions, start=1):
-
-                print(
-                    f"\nPortion {index}/{total_portions}: "
-                    f"{portion[:80]}"
-                )
-
-                communicate = edge_tts.Communicate(
-                    portion,
-                    voice=VOICE,
-                    max_retries=EDGE_RETRIES,
-                    retry_delay=EDGE_RETRY_DELAY
-                )
-
-                async for message in communicate.stream():
-
-                    msg_type = message.get("type")
-
-                    if msg_type == "audio":
-                        audio_file.write(message["data"])
-
-                    elif msg_type == "SentenceBoundary":
-                        duration += message.get("duration", 0)
-
-                char_count += len(portion)
-                pbar.update(len(portion))
-
-            if char_count < total_chars:
-                pbar.update(total_chars - char_count)
-
-    print(
-        f"Chapter generated "
-        f"duration={microseconds_to_hms(duration)} "
-        f"total_chars={total_chars} "
-        f"portions={total_portions}"
-    )
-
-    return duration
-
-
-async def generate_with_progress_new1(text: str, output_path: Path):
-    sentences = re.findall(
-        r'.+?(?:[.!?…]+["»”\']*|$)',
-        text,
-        re.DOTALL
-    )
-    sentences = [s.strip() for s in sentences if s.strip()]
-
-    total_chars = len(text)
-    total_sentences = len(sentences)
-    duration = 0
-    char_count = 0
-
-    print(f" total_chars={total_chars}")
-    print(f" total_sentences={total_sentences}")
-
-    with open(output_path, "wb") as audio_file:
-        with tqdm(
-            total=total_chars,
-            desc="Generating",
-            unit="char",
-            position=0,
-            ncols=100
-        ) as pbar:
-
-            for index, sentence in enumerate(sentences, start=1):
-                
-                print(
-                    f"\nSentence {index}/{total_sentences}: "
-                    f"{sentence[:80]}"
-                )
-                
-                communicate = edge_tts.Communicate(
-                    sentence,
-                    voice=VOICE,
-                    max_retries=EDGE_RETRIES,
-                    retry_delay=EDGE_RETRY_DELAY
-                )
-
-                try:
-                    async for message in communicate.stream():
-                        msg_type = message.get("type")
-
-                        if msg_type == "audio":
-                            audio_file.write(message["data"])
-
-                        elif msg_type == "SentenceBoundary":
-                            duration += message.get("duration", 0)
-
-                finally:
-                    print(f"\nClose connection after this sentence."
-                    )
-                    await communicate.stream().__anext__() if False else None
-
-                char_count += len(sentence)
-                pbar.update(len(sentence))
-
-                print(
-                    f" Sentence {index}/{len(sentences)} completed"
-                )
-
-            if char_count < total_chars:
-                pbar.update(total_chars - char_count)
-
-    print(
-        f"Chapter generated "
-        f"duration={microseconds_to_hms(duration)} "
-        f"total_chars={total_chars}"
-    )
-
-    return duration
-
-ATTEMPTS = 20
-
-async def generate_with_progress_old(text: str, output_path: Path) : 
-
-    communicate = edge_tts.Communicate(text, voice=VOICE, max_retries=EDGE_RETRIES, retry_delay=EDGE_RETRY_DELAY) 
-    total_chars = len(text)
-    print(f" total_chars={total_chars}") 
-    print(f" output_path={output_path}") 
-    # Open file for writing
-    duration = 0
-    with open(output_path, "wb") as audio_file:
-        # Character-based progress bar
-        with tqdm(total=total_chars, desc="Generating", unit="char", position=0, ncols=100) as pbar:
-            char_count = 0
-
-            async for message in communicate.stream():
-                
-                msg_type = message.get("type")
-
-                if msg_type == "audio":
-                    audio_file.write(message["data"])
-
-                elif msg_type == "SentenceBoundary":
-                    duration += message.get("duration", 0)
-                    # increment bar by characters in sentence
-                    sentence_text = message.get("text", "")
-                    increment = len(sentence_text)
-                    char_count += increment
-                    pbar.update(increment)
-                    await asyncio.sleep(3)
-
-            # When loop finishes, ensure progress reaches 100%
-            if char_count < total_chars:
-                pbar.update(total_chars - char_count)
-    print(f"Chapter generated duration={microseconds_to_hms(duration)} total_chars={total_chars}") 
-    return duration
-
-
-async def synthesize_with_progress(text: str, target: Path) -> bool:
+async def synthesize_with_progress(text: str, target: Path, voice: str = VOICE) :
 
     was_retried = False
     partial = target.with_suffix(".part")
@@ -431,9 +237,7 @@ async def synthesize_with_progress(text: str, target: Path) -> bool:
         try:
             communicate = edge_tts.Communicate(
                 text,
-                voice=VOICE,
-                max_retries=EDGE_RETRIES,
-                retry_delay=EDGE_RETRY_DELAY
+                voice
             )
 
             char_count = 0
@@ -485,6 +289,7 @@ async def synthesize_with_progress(text: str, target: Path) -> bool:
                 TimeoutError, OSError) as exc:
 
             partial.unlink(missing_ok=True)
+            delay = min(2 ** attempt, 1000)
 
             if attempt == ATTEMPTS:
                 raise RuntimeError(
@@ -495,54 +300,16 @@ async def synthesize_with_progress(text: str, target: Path) -> bool:
             print(
                 f"\nretry {partial.name} "
                 f"({attempt}/{ATTEMPTS}): {exc!r} "
-                f"wait {2**attempt} sec.\n"
+                f"wait {delay} sec.\n"
             )
 
-            was_retried = True
-            await asyncio.sleep(2**attempt)
-
-    return was_retried
+            await asyncio.sleep(delay)
 
 
 
-async def synthesize(text: str, target: Path) -> bool:
-    was_retried = False
-    partial = target.with_suffix(".part")
-
-    for attempt in range(1, ATTEMPTS + 1):
-
-        try:
-            await edge_tts.Communicate(text, VOICE).save(str(partial))
-
-            # Append generated audio to target
-            with partial.open("rb") as src, target.open("ab") as dst:
-                dst.write(src.read())
-
-            partial.unlink()
-
-            return was_retried
-
-        except (EdgeTTSException, aiohttp.ClientError, TimeoutError) as exc:
-            partial.unlink(missing_ok=True)
-
-            if attempt == ATTEMPTS:
-                raise RuntimeError(
-                    f"TTS failed after {ATTEMPTS} attempts: "
-                    f"{partial.name}: {exc!r}"
-                ) from exc
-
-            print(
-                f"\nretry   {partial.name} "
-                f"({attempt}/{ATTEMPTS}): {exc!r} "
-                f"wait {8 * attempt} sec.\n"
-            )
-
-            was_retried = True
-            await asyncio.sleep(2**attempt)
-
-    return was_retried
-
-async def generate_with_chunk(text: str, output_path: Path):
+async def generate_with_chunk(text: str, 
+                              output_path: Path,
+                              voice: str = VOICE):
 
 
     print(f"output_path={output_path}")
@@ -556,66 +323,18 @@ async def generate_with_chunk(text: str, output_path: Path):
 
     print(f"total_chars={total_chars}")
     # Generate audio for this sentence
-    was_retried = await synthesize_with_progress(text, output_path)
+    await synthesize_with_progress(text, output_path, voice)
 
-
-
-async def generate_with_progress_sentenced(text: str, output_path: Path):
-
-    total_chars = len(text)
-
-    print(f"total_chars={total_chars}")
-    print(f"output_path={output_path}")
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Split text into sentences
-    sentences = re.split(r'(?<=[.!?])\s+', text)
-    sentences = [s.strip() for s in sentences if s.strip()]
-
-    # Start with an empty output file
-    # truncates the file to zero bytes before generating audio.
-    output_path.write_bytes(b"")
-
-    # Progress bar
-    with tqdm(
-        total=len(sentences),
-        desc="Generating audio",
-        unit="sentence",
-        dynamic_ncols=True
-    ) as pbar:
-
-        for number, sentence in enumerate(sentences, start=1):
-
-            pbar.set_postfix(
-                chars=len(sentence),
-                refresh=True
-            )
-
-            # print( f"\n{number:04d}. {sentence[:80]} sentence length: {len(sentence)}")
-            
-
-            # Generate audio for this sentence
-            was_retried = await synthesize(sentence, output_path)
-
-            pbar.update(1)
-
-            # print(f"File exists: {output_path.exists()} was_retried={was_retried}")
-            
-
-            # Wait before starting the next sentence
-            if number < len(sentences):
-
-                sec = 120 if was_retried else 3
-
-                pbar.set_postfix_str(f"waiting {sec}s")
-                await asyncio.sleep(sec)
-  
 
 # ===============================
 # Main logic
 # ===============================
-async def run(fb2_path: Path, selected_chunks=None, chunked: bool = False, chunk_size:int=CHUNK_SIZE, audio_path=BASE_AUDIO_PATH, sentenced: bool=False):
+async def run(fb2_path: Path, 
+              selected_chunks=None, 
+              chunked: bool = False, 
+              chunk_size:int=CHUNK_SIZE, 
+              audio_path=BASE_AUDIO_PATH,
+              voice: str = VOICE):
     
     if not audio_path.exists():
         raise FileNotFoundError(f"Audio path not found: {audio_path}")
@@ -626,7 +345,7 @@ async def run(fb2_path: Path, selected_chunks=None, chunked: bool = False, chunk
     if fb2_path.suffix.lower() != ".fb2":
         raise ValueError(f"Invalid file type, must be .fb2: {fb2_path}")
     
-    if not VOICE:
+    if not voice:
         raise AudioGenerationError("Voice not configured")
 
     title, author, chapters = parse_fb2(fb2_path)
@@ -666,10 +385,7 @@ async def run(fb2_path: Path, selected_chunks=None, chunked: bool = False, chunk
             print(f"Override chunk {i} - {mp3_path} already exists")
 
         try:
-            if sentenced:
-                await generate_with_progress_sentenced(chunk_text, mp3_path)
-            else:    
-                await generate_with_chunk(chunk_text, mp3_path)
+            await generate_with_chunk(chunk_text, mp3_path, voice)
             await asyncio.sleep(10)
         except Exception as e:
             print(f"❌ Failed chapter {i}: {e}")
@@ -692,9 +408,9 @@ async def process_directory(
     selected_chunks,
     audio_path: Path,
     chunk_size:int=CHUNK_SIZE,
-    sentenced: bool = False,
     recursive: bool = False,
     skip_existing: bool = False,
+    voice: str = VOICE
 ):
     if recursive:
         fb2_files = sorted(source_dir.rglob("*.fb2"))
@@ -730,9 +446,9 @@ async def process_directory(
                 fb2,
                 selected_chunks=selected_chunks,
                 chunked=chunked,
-                chunk_size=chunk-size,
+                chunk_size=chunk_size,
                 audio_path=audio_path,
-                sentenced=sentenced
+                voice=voice
             )
             success += 1
 
@@ -773,14 +489,6 @@ Single file:
 Single file with chunking:
     python edge_fb2_to_mp3.py book.fb2 --chunked
 
-Convert all FB2 files in folder:
-    python edge_fb2_to_mp3.py "\\HOME7\Books"
-
-Convert all FB2 files recursively:
-    python edge_fb2_to_mp3.py "\\HOME7\Books" --recursive
-
-Skip already converted books:
-    python edge_fb2_to_mp3.py "\\HOME7\Books" --recursive --skip-existing
 """
     )
 
@@ -808,13 +516,7 @@ Skip already converted books:
         "--chunk_size",
         type=int,
         default=CHUNK_SIZE,
-        help="Maximum characters per chunk (default: {CHUNK_SIZE})"
-    )
-
-    parser.add_argument(
-        "--sentenced",
-        action="store_true",
-        help="Process chunk by sentenced"
+        help= f"Maximum characters per chunk (default: {CHUNK_SIZE})"
     )
     
     parser.add_argument(
@@ -839,7 +541,7 @@ Skip already converted books:
     parser.add_argument(
         "--voice",
         type=str,
-        default="ru-RU-DmitryNeural",
+        default=VOICE,
         help=f"Edge voice (default: ru-RU-DmitryNeural)"
     )
     
@@ -847,7 +549,8 @@ Skip already converted books:
     
     print(f"parse_args:{args}")
     
-    # return
+    if args.chunk_size <= 0:
+        parser.error("--chunk_size must be greater than zero")
 
     # Create destination folder if it does not exist
     args.dest.mkdir(parents=True, exist_ok=True)
@@ -860,8 +563,8 @@ Skip already converted books:
                 selected_chunks=args.chunks,
                 chunked=args.chunked,
                 chunk_size=args.chunk_size,
-                sentenced=args.sentenced,
-                audio_path=args.dest
+                audio_path=args.dest,
+                voice=args.voice
             )
         )
 
@@ -875,7 +578,8 @@ Skip already converted books:
                 audio_path=args.dest,
                 chunk_size=args.chunk_size,
                 recursive=args.recursive,
-                skip_existing=args.skip_existing
+                skip_existing=args.skip_existing,
+                voice=args.voice
             )
         )
 
